@@ -738,9 +738,9 @@ hostgroup_format = "mycustomfieldname"
 NetBox-Zabbix-sync - ERROR - ESXI1 has no reliable hostgroup. This is most likely due to the use of custom fields that are empty.
 ```
 
-### Extended site properties
+### Site properties
 
-By default, NetBox will only return the following properties under the 'site' key for a device:
+NetBox normally returns only a compact subset of properties under the `site` key:
 
 - site id
 - (api) url
@@ -749,19 +749,11 @@ By default, NetBox will only return the following properties under the 'site' ke
 - slug
 - description
 
-However, NetBox-Zabbix-Sync can extend these site properties with the full site
-information so you can use it in inventory fields, tags, usermacros, or config
-contexts. When an inventory, tag, or usermacro map references a site property
-omitted from NetBox's nested site data, the sync loads full site details before
-applying the map.
-
-Set the following option to preload site details for other uses as well:
-
-`extended_site_properties = True`
-
-This can add NetBox API requests when no other sync operation needs the full
-site record. Hostgroup generation may already load the same record for a
-synced device or VM.
+The sync fetches the full site record automatically before processing each
+device or VM so all site properties are available to inventory fields, tags,
+usermacros, proxy custom fields, and config contexts. This follows upstream
+behavior and can add one NetBox API request for each processed source with a
+site.
 
 ### Device status
 
@@ -1376,8 +1368,8 @@ Devices and VMs.
 
 You can also assign these custom fields to a site to allow all devices/VMs
 in that site to be configured with the same proxy or proxy group.
-In order for this to work, `extended_site_properties` needs to be enabled in
-the configuration as well.
+Site details are loaded automatically, so no additional configuration is
+required.
 
 To use the custom fields for proxy configuration, configure one or both
 of the following settings in the configuration file with the actual names of your

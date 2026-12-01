@@ -188,8 +188,8 @@ fork's older core/device structure wholesale.
   expected-failure markers and added ID-based regression coverage.
 - Corrected custom-field queries to use NetBox's `object_type` filter and
   normalized select-field template values across NetBox 4.6 and 4.7. Site maps
-  now load omitted site properties before mapping; global preloading remains
-  available through `extended_site_properties`.
+  load full site records before mapping, matching upstream's automatic site
+  hydration behavior.
 - Updated functional assertions to distinguish filtered object requests from
   the unfiltered status-report scan, and detailed action journals from
   transition-based status journals. Clarified the corresponding configuration

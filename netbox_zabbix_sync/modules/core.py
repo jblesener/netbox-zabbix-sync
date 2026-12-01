@@ -49,9 +49,6 @@ from netbox_zabbix_sync.modules.tools import (
 from netbox_zabbix_sync.modules.virtual_machine import VirtualMachine
 
 logger = get_logger()
-_NESTED_SITE_PROPERTIES = frozenset(
-    {"id", "url", "display", "name", "slug", "description"}
-)
 
 
 class UnsyncedSummary:
@@ -654,34 +651,6 @@ class Sync:
         return device_filters, vm_filters, device_unrestricted, vm_unrestricted
 
     @staticmethod
-    def _site_details_needed(host):
-        """Return whether site details must be available before mapping fields."""
-        config = host.config
-        if config.get("extended_site_properties"):
-            return True
-
-        mappings = []
-        if config.get("inventory_sync") and config.get("inventory_mode") in {
-            "manual",
-            "automatic",
-        }:
-            mappings.append(host._inventory_map())
-        if config.get("usermacro_sync"):
-            mappings.append(host._usermacro_map())
-        if config.get("tag_sync"):
-            mappings.append(host._tag_map())
-
-        return any(
-            isinstance(path, str)
-            and path.startswith("site/")
-            and path.removeprefix("site/").split("/", 1)[0]
-            not in _NESTED_SITE_PROPERTIES
-            for mapping in mappings
-            if isinstance(mapping, Mapping)
-            for path in mapping
-        )
-
-    @staticmethod
     def _owner_details_needed(host):
         """Return whether an owner group's nested details are mapped."""
         mappings = []
@@ -704,7 +673,7 @@ class Sync:
 
     def _extend_site_properties(self, host, netbox_object):
         site = getattr(netbox_object, "site", None)
-        if site is None or not self._site_details_needed(host):
+        if site is None:
             return
         logger.debug("Host %s: extending site information.", host.name)
         site.full_details()

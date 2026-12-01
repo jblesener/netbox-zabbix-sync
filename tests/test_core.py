@@ -594,6 +594,16 @@ class TestSyncZabbixAuthentication(unittest.TestCase):
 class TestSyncDeviceProcessing(unittest.TestCase):
     """Test device processing in sync function."""
 
+    def test_site_details_are_extended_unconditionally(self):
+        """All processed sites are hydrated regardless of mapping configuration."""
+        site = SimpleNamespace(full_details=MagicMock())
+        netbox_object = SimpleNamespace(site=site)
+        host = SimpleNamespace(name="device1", config={})
+
+        Sync()._extend_site_properties(host, netbox_object)
+
+        site.full_details.assert_called_once_with()
+
     def test_owner_details_are_extended_for_nested_group_tag_maps(self):
         """Owner group mappings need data omitted from nested owner records."""
         owner = SimpleNamespace(has_details=False, full_details=MagicMock())

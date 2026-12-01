@@ -231,14 +231,6 @@ traverse_roles = False
 # Requires additional permissions in Zabbix
 create_hostgroups = True
 
-## Extended site properties
-# By default, NetBox will only return basic site info for any device or VM.
-# Set this to True to preload additional site info for all processed devices/VMs.
-# Maps that reference a site property omitted from NetBox's nested site data
-# load the full site record automatically before applying the map.
-# This can add API queries when no other sync operation needs the full record.
-extended_site_properties = False
-
 ## Filtering
 # Custom filter, variable must be present but can be left empty for no filtering.
 # A couple of examples:

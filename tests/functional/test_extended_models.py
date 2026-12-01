@@ -1,10 +1,9 @@
-"""The extended_* settings, which change what NetBox returns rather than what we do.
+"""Extended NetBox records and the fields they expose to the sync.
 
 NetBox serves related objects on a device in a *nested* form carrying only a
-handful of fields. `extended_site_properties`, `extended_virtual_chassis` and
-`extended_ips` each call `full_details()` on one of them, trading extra API
-requests for the rest of the fields -- which then become available to the
-inventory, usermacro and tag maps.
+handful of fields. Site records are always expanded. `extended_virtual_chassis`
+and `extended_ips` optionally do the same for their corresponding nested
+records, trading extra API requests for the rest of the fields.
 
 This is the one group of features a mocked test cannot express an opinion
 about, in either direction:
@@ -28,13 +27,10 @@ is `dict(self)[key]` and does no such thing.
    value rather than to its real value -- see
    `test_unextended_mapped_field_maps_to_empty_string`.
 2. Hostgroup generation also lazily fetches site details, but it runs after
-   field mapping. Core therefore preloads site details before mapping whenever
-   a configured map references a site property absent from the nested record.
+   field mapping. Core therefore preloads every site record before mapping.
 """
 
 from urllib.parse import urlparse
-
-import pytest
 
 from tests.functional.bootstrap.seed_netbox import SITE_LATITUDE, SITE_LONGITUDE
 from tests.functional.conftest import macro_values
@@ -85,18 +81,17 @@ def test_unextended_mapped_field_maps_to_empty_string(
     assert host["inventory"]["chassis"] == ""
 
 
-# --- extended_site_properties -----------------------------------------------
+# --- site properties ---------------------------------------------------------
 
 
-def test_site_is_fetched_even_without_extended_site_properties(
+def test_site_is_fetched_before_mapping(
     device_factory, seeded, sync_runner, netbox_requests, zabbix_host
 ):
-    """A map can use extended site properties without the global flag.
+    """A map can use all site properties without extra configuration.
 
-    The nested site omits latitude, so core must load full site details before
-    the inventory mapper walks `site/latitude`. Hostgroup generation also
-    needs site details later; loading them here reuses that request rather
-    than adding another one.
+    The nested site omits latitude, so core loads full site details before the
+    inventory mapper walks `site/latitude`. Hostgroup generation reuses that
+    request.
 
     This is pinned so a future change in pynetbox's lazy loading cannot make
     mappings silently receive empty values.
@@ -106,7 +101,6 @@ def test_site_is_fetched_even_without_extended_site_properties(
     sync_runner(
         device_filter={"name": device.name},
         **INVENTORY_MANUAL_CONFIG,
-        extended_site_properties=False,
         device_inventory_map={"site/latitude": "location_lat", "name": "name"},
     )
 
@@ -116,21 +110,13 @@ def test_site_is_fetched_even_without_extended_site_properties(
     assert host["inventory"]["location_lat"] == SITE_LATITUDE
 
 
-def test_site_geo_synced_with_extended_site_properties(
-    device_factory, run_sync, zabbix_host
-):
-    """With the flag on, the site's geo data reaches Zabbix inventory.
-
-    The flag also makes the data available to other consumers such as config
-    context rendering; a map that names an omitted site property preloads it
-    automatically.
-    """
+def test_site_geo_is_synced_automatically(device_factory, run_sync, zabbix_host):
+    """Full site data is available to inventory and other downstream consumers."""
     device = device_factory(address="10.0.0.101/24")
 
     run_sync(
         device.name,
         **INVENTORY_MANUAL_CONFIG,
-        extended_site_properties=True,
         device_inventory_map={
             "site/latitude": "location_lat",
             "site/longitude": "location_lon",
@@ -145,19 +131,13 @@ def test_site_geo_synced_with_extended_site_properties(
     assert inventory["location_lon"] == SITE_LONGITUDE
 
 
-@pytest.mark.parametrize("extended", [False, True], ids=["flag-off", "flag-on"])
-def test_site_costs_one_fetch_per_host_either_way(
-    device_factory, seeded, sync_runner, netbox_requests, zabbix_host, extended
+def test_site_costs_one_fetch_per_host(
+    device_factory, seeded, sync_runner, netbox_requests, zabbix_host
 ):
-    """The site is fetched once per host whether the flag is set or not.
+    """The site is fetched once per host.
 
-    The site map preloads details before inventory mapping. The later
-    hostgroup lookup reuses each device's site Record, so the extension flag
-    does not duplicate that request.
-
-    Which means the config file's warning that this setting "will increase the
-    number of API queries" does not describe these mapped devices: there is
-    one site request per host with the flag both off and on.
+    Later hostgroup and proxy lookups reuse the Record, so preloading does not
+    duplicate the request.
     """
     first = device_factory(address="10.0.0.102/24")
     second = device_factory(address="10.0.0.103/24")
@@ -165,7 +145,6 @@ def test_site_costs_one_fetch_per_host_either_way(
     sync_runner(
         device_filter={"name": [first.name, second.name]},
         **INVENTORY_MANUAL_CONFIG,
-        extended_site_properties=extended,
         device_inventory_map={"site/latitude": "location_lat", "name": "name"},
     )
 
