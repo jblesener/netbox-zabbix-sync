@@ -592,6 +592,40 @@ class TestSyncZabbixAuthentication(unittest.TestCase):
 class TestSyncDeviceProcessing(unittest.TestCase):
     """Test device processing in sync function."""
 
+    def test_owner_details_are_extended_for_nested_group_tag_maps(self):
+        """Owner group mappings need data omitted from nested owner records."""
+        owner = SimpleNamespace(has_details=False, full_details=MagicMock())
+        netbox_object = SimpleNamespace(owner=owner)
+        host = MagicMock()
+        host.name = "device1"
+        host.config = {
+            "inventory_sync": False,
+            "usermacro_sync": False,
+            "tag_sync": True,
+        }
+        host._tag_map.return_value = {"owner/group/name": "owner_group"}
+
+        Sync()._extend_owner_properties(host, netbox_object)
+
+        owner.full_details.assert_called_once_with()
+
+    def test_owner_details_are_not_extended_for_owner_name_only(self):
+        """The brief owner record is sufficient for its name."""
+        owner = SimpleNamespace(has_details=False, full_details=MagicMock())
+        netbox_object = SimpleNamespace(owner=owner)
+        host = MagicMock()
+        host.name = "device1"
+        host.config = {
+            "inventory_sync": False,
+            "usermacro_sync": False,
+            "tag_sync": True,
+        }
+        host._tag_map.return_value = {"owner/name": "owner"}
+
+        Sync()._extend_owner_properties(host, netbox_object)
+
+        owner.full_details.assert_not_called()
+
     def _setup_netbox_mock(self, mock_api, devices=None, vms=None):
         """Helper to setup a working NetBox mock."""
         mock_netbox = MagicMock()

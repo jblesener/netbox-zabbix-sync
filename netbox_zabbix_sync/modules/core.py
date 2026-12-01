@@ -679,12 +679,42 @@ class Sync:
             for path in mapping
         )
 
+    @staticmethod
+    def _owner_details_needed(host):
+        """Return whether an owner group's nested details are mapped."""
+        mappings = []
+        if host.config.get("inventory_sync") and host.config.get("inventory_mode") in {
+            "manual",
+            "automatic",
+        }:
+            mappings.append(host._inventory_map())
+        if host.config.get("usermacro_sync"):
+            mappings.append(host._usermacro_map())
+        if host.config.get("tag_sync"):
+            mappings.append(host._tag_map())
+
+        return any(
+            isinstance(path, str) and path.startswith("owner/group/")
+            for mapping in mappings
+            if isinstance(mapping, Mapping)
+            for path in mapping
+        )
+
     def _extend_site_properties(self, host, netbox_object):
         site = getattr(netbox_object, "site", None)
         if site is None or not self._site_details_needed(host):
             return
         logger.debug("Host %s: extending site information.", host.name)
         site.full_details()
+
+    def _extend_owner_properties(self, host, netbox_object):
+        owner = getattr(netbox_object, "owner", None)
+        if owner is None or not self._owner_details_needed(host):
+            return
+        if getattr(owner, "has_details", False):
+            return
+        logger.debug("Host %s: extending owner information.", host.name)
+        owner.full_details()
 
     def _add_status_target(
         self,
@@ -1336,6 +1366,7 @@ class Sync:
             return True
 
         self._extend_site_properties(vm, nb_object)
+        self._extend_owner_properties(vm, nb_object)
         if source_type == "vm" and self.config["extended_ips"]:
             logger.debug("Host %s: extending IP information.", vm.name)
             extend_ips(nb_object)
@@ -1474,6 +1505,7 @@ class Sync:
             )
 
         self._extend_site_properties(device, nb_device)
+        self._extend_owner_properties(device, nb_device)
         if device_config["extended_virtual_chassis"] and nb_device.virtual_chassis:
             logger.debug("Host %s: extending virtual chassis information.", device.name)
             nb_device.virtual_chassis.full_details()
