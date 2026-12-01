@@ -6,14 +6,21 @@ import pytest
 
 from netbox_zabbix_sync.modules.exceptions import JinjaRenderError
 from netbox_zabbix_sync.modules.tools import (
+    HOST_GROUPS_NAMING_THRESHOLD,
     build_path,
     cf_to_string,
     choice_value,
     field_mapper,
     jinjafy_config_context,
     sanatize_log_output,
+    zabbix_version,
 )
 from tests.netbox_payloads import EXPECTED, NETBOX_VERSIONS, cf_cases, cf_value
+
+
+@pytest.mark.parametrize("version", ["5.0.0", "6.0.1", "6.4.0"])
+def test_pre_zabbix_7_uses_legacy_hostgroup_response_key(version):
+    assert zabbix_version(version) < HOST_GROUPS_NAMING_THRESHOLD
 
 
 def test_sanatize_log_output_secrets():
@@ -343,6 +350,15 @@ class TestBuildPath:
 
     def test_unknown_endpoint_returns_empty(self):
         assert build_path("nope", [region("EU", 0, None)]) == []
+
+    def test_record_without_depth_is_its_own_path(self):
+        """Device roles before NetBox 4.3 are flat: no `_depth`, no `parent`.
+
+        build_path must treat such a record as top level rather than raise
+        KeyError, so traverse_roles is harmless on an older NetBox.
+        """
+        records = [{"name": "Switch"}, {"name": "Router"}]
+        assert build_path("Switch", records) == ["Switch"]
 
     def test_reused_ancestor_name_still_resolves(self):
         """`North` under both EU and US should still resolve EU's leaf's path.

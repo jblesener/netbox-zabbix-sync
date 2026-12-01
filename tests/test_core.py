@@ -16,9 +16,11 @@ from zabbix_utils import APIRequestError
 from netbox_zabbix_sync.modules.core import Sync, UnsyncedSummary, logger
 from netbox_zabbix_sync.modules.device import CLEANUP_INSTANCE_TAG, CLEANUP_SOURCE_TAG
 from netbox_zabbix_sync.modules.exceptions import SyncError
+from tests.fakes import FakeNetBox, connect, netbox_mock, zabbix_host, zabbix_mock
 
 SNMP_INTERFACE_TYPE = 2
 AGENT_INTERFACE_TYPE = 1
+VM_CONTEXT = {"zabbix": {"templates": ["TestTemplate"]}}
 
 
 class MockListObject:
@@ -428,7 +430,7 @@ class TestNetboxTokenHandling(unittest.TestCase):
 class TestSyncNetboxConnection(unittest.TestCase):
     """Test NetBox connection handling in sync function."""
 
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_sync_error_on_netbox_connection_error(self, mock_api):
         """Test that sync returns False when NetBox connection fails."""
         mock_netbox = MagicMock()
@@ -454,7 +456,7 @@ class TestSyncNetboxConnection(unittest.TestCase):
 class TestZabbixUserTokenConflict(unittest.TestCase):
     """Test that sync returns False when both ZABBIX_USER/PASS and ZABBIX_TOKEN are set."""
 
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_sync_error_on_user_token_conflict(self, mock_api):
         """Test that sync returns False when both user/pass and token are provided."""
         mock_netbox = MagicMock()
@@ -484,8 +486,8 @@ class TestSyncZabbixConnection(unittest.TestCase):
         mock_netbox.version = "3.5"
         return mock_netbox
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_sync_exits_on_zabbix_api_error(self, mock_api, mock_zabbix_api):
         """Test that sync exits when Zabbix API authentication fails."""
         # Simulate Netbox API
@@ -544,8 +546,8 @@ class TestSyncZabbixAuthentication(unittest.TestCase):
         mock_zabbix.proxygroup.get.return_value = []
         return mock_zabbix
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_sync_uses_user_password_when_no_token(self, mock_api, mock_zabbix_api):
         """Test that sync uses user/password auth when no token is provided."""
         self._setup_netbox_mock(mock_api)
@@ -566,8 +568,8 @@ class TestSyncZabbixAuthentication(unittest.TestCase):
         self.assertEqual(call_kwargs["password"], "zbx_pass")
         self.assertNotIn("token", call_kwargs)
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_sync_uses_token_when_provided(self, mock_api, mock_zabbix_api):
         """Test that sync uses token auth when token is provided."""
         self._setup_netbox_mock(mock_api)
@@ -653,8 +655,8 @@ class TestSyncDeviceProcessing(unittest.TestCase):
         return mock_zabbix
 
     @patch("netbox_zabbix_sync.modules.core.PhysicalDevice")
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_sync_processes_devices_from_netbox(
         self, mock_api, mock_zabbix_api, mock_physical_device
     ):
@@ -686,8 +688,8 @@ class TestSyncDeviceProcessing(unittest.TestCase):
 
     @patch("netbox_zabbix_sync.modules.core.VirtualMachine")
     @patch("netbox_zabbix_sync.modules.core.PhysicalDevice")
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_sync_processes_vms_when_enabled(
         self, mock_api, mock_zabbix_api, mock_physical_device, mock_virtual_machine
     ):
@@ -718,8 +720,8 @@ class TestSyncDeviceProcessing(unittest.TestCase):
         self.assertEqual(mock_virtual_machine.call_count, 2)
 
     @patch("netbox_zabbix_sync.modules.core.VirtualMachine")
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_sync_skips_vms_when_disabled(
         self, mock_api, mock_zabbix_api, mock_virtual_machine
     ):
@@ -742,6 +744,34 @@ class TestSyncDeviceProcessing(unittest.TestCase):
 
         # Verify VirtualMachine was never called
         mock_virtual_machine.assert_not_called()
+
+    @patch("netbox_zabbix_sync.modules.core.VirtualMachine")
+    @patch("netbox_zabbix_sync.modules.core.PhysicalDevice")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
+    def test_disabling_devices_keeps_vm_sync_enabled(
+        self, mock_api, mock_zabbix_api, mock_physical_device, mock_virtual_machine
+    ):
+        """Disabling physical devices must not disable independent VM sync."""
+        vm = MockNetboxVM(vm_id=1, name="vm1")
+        mock_netbox = self._setup_netbox_mock(mock_api, vms=[vm])
+        self._setup_zabbix_mock(mock_zabbix_api)
+        mock_virtual_machine.return_value.zbx_template_names = []
+
+        syncer = Sync({"sync_devices": False, "sync_vms": True})
+        syncer.connect(
+            "http://netbox.local",
+            "nb_token",
+            "http://zabbix.local",
+            "user",
+            "pass",
+            None,
+        )
+        syncer.start()
+
+        mock_netbox.dcim.devices.filter.assert_not_called()
+        mock_physical_device.assert_not_called()
+        mock_virtual_machine.assert_called_once()
 
 
 class TestSyncAzureSubscriptions(unittest.TestCase):
@@ -789,8 +819,8 @@ class TestSyncAzureSubscriptions(unittest.TestCase):
         config.update(overrides)
         return config
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_sync_azure_subscriptions_disabled_does_not_query_tenants(
         self, mock_api, mock_zabbix_api
     ):
@@ -811,8 +841,8 @@ class TestSyncAzureSubscriptions(unittest.TestCase):
 
         mock_netbox.tenancy.tenants.filter.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_sync_azure_subscription_creates_zabbix_host(
         self, mock_api, mock_zabbix_api
     ):
@@ -889,8 +919,8 @@ class TestSyncAzureSubscriptions(unittest.TestCase):
         mock_zabbix.hostgroup.create.assert_any_call(name="Azure/Subscriptions")
         mock_zabbix.hostgroup.create.assert_any_call(name="Azure")
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_existing_linked_azure_host_gets_cleanup_ownership_tags(
         self, mock_api, mock_zabbix_api
     ):
@@ -944,8 +974,8 @@ class TestSyncAzureSubscriptions(unittest.TestCase):
             ],
         )
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_sync_azure_subscription_updates_existing_macros(
         self, mock_api, mock_zabbix_api
     ):
@@ -994,8 +1024,8 @@ class TestSyncAzureSubscriptions(unittest.TestCase):
             ],
         )
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_missing_azure_host_id_is_cleared_and_recreated(
         self, mock_api, mock_zabbix_api
     ):
@@ -1020,8 +1050,8 @@ class TestSyncAzureSubscriptions(unittest.TestCase):
         self.assertEqual(tenant.custom_fields["zabbix_hostid"], 30)
         self.assertEqual(save.call_count, 2)
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_azure_lookup_error_preserves_host_id(self, mock_api, mock_zabbix_api):
         tenant = MockNetboxTenant(zabbix_hostid=42)
         self._setup_netbox_mock(mock_api, tenants=[tenant])
@@ -1042,8 +1072,8 @@ class TestSyncAzureSubscriptions(unittest.TestCase):
         mock_zabbix.host.create.assert_not_called()
         self.assertEqual(tenant.custom_fields["zabbix_hostid"], 42)
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_invalid_azure_host_lookup_preserves_host_id(
         self, mock_api, mock_zabbix_api
     ):
@@ -1066,8 +1096,8 @@ class TestSyncAzureSubscriptions(unittest.TestCase):
         mock_zabbix.host.create.assert_not_called()
         self.assertEqual(tenant.custom_fields["zabbix_hostid"], 42)
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_stale_azure_host_id_can_adopt_replacement_in_same_run(
         self, mock_api, mock_zabbix_api
     ):
@@ -1114,8 +1144,8 @@ class TestSyncAzureSubscriptions(unittest.TestCase):
         self.assertEqual(tenant.custom_fields["zabbix_hostid"], 88)
         self.assertEqual(save.call_count, 2)
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_sync_azure_subscription_skips_missing_required_data(
         self, mock_api, mock_zabbix_api
     ):
@@ -1154,17 +1184,13 @@ class TestSyncZabbixVersionHandling(unittest.TestCase):
         mock_netbox.dcim.regions.all.return_value = []
         return mock_netbox
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_sync_uses_host_proxy_name_for_zabbix_6(self, mock_api, mock_zabbix_api):
         """Test that sync uses 'host' as proxy name field for Zabbix 6."""
         self._setup_netbox_mock(mock_api)
 
-        mock_zabbix = MagicMock()
-        mock_zabbix_api.return_value = mock_zabbix
-        mock_zabbix.version = "6.0"
-        mock_zabbix.hostgroup.get.return_value = []
-        mock_zabbix.template.get.return_value = []
+        mock_zabbix = zabbix_mock(mock_zabbix_api, version="6.0.0")
         mock_zabbix.proxy.get.return_value = [{"proxyid": "1", "host": "proxy1"}]
 
         syncer = Sync()
@@ -1181,17 +1207,13 @@ class TestSyncZabbixVersionHandling(unittest.TestCase):
         # Verify proxy.get was called with 'host' field
         mock_zabbix.proxy.get.assert_called_with(output=["proxyid", "host"])
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_sync_uses_name_proxy_field_for_zabbix_7(self, mock_api, mock_zabbix_api):
         """Test that sync uses 'name' as proxy name field for Zabbix 7."""
         self._setup_netbox_mock(mock_api)
 
-        mock_zabbix = MagicMock()
-        mock_zabbix_api.return_value = mock_zabbix
-        mock_zabbix.version = "7.0"
-        mock_zabbix.hostgroup.get.return_value = []
-        mock_zabbix.template.get.return_value = []
+        mock_zabbix = zabbix_mock(mock_zabbix_api, version="7.0.0")
         mock_zabbix.proxy.get.return_value = [{"proxyid": "1", "name": "proxy1"}]
         mock_zabbix.proxygroup.get.return_value = []
 
@@ -1209,19 +1231,13 @@ class TestSyncZabbixVersionHandling(unittest.TestCase):
         # Verify proxy.get was called with 'name' field
         mock_zabbix.proxy.get.assert_called_with(output=["proxyid", "name"])
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_sync_fetches_proxygroups_for_zabbix_7(self, mock_api, mock_zabbix_api):
         """Test that sync fetches proxy groups for Zabbix 7."""
         self._setup_netbox_mock(mock_api)
 
-        mock_zabbix = MagicMock()
-        mock_zabbix_api.return_value = mock_zabbix
-        mock_zabbix.version = "7.0"
-        mock_zabbix.hostgroup.get.return_value = []
-        mock_zabbix.template.get.return_value = []
-        mock_zabbix.proxy.get.return_value = []
-        mock_zabbix.proxygroup.get.return_value = []
+        mock_zabbix = zabbix_mock(mock_zabbix_api, version="7.0.0")
 
         syncer = Sync()
         syncer.connect(
@@ -1237,18 +1253,13 @@ class TestSyncZabbixVersionHandling(unittest.TestCase):
         # Verify proxygroup.get was called for Zabbix 7
         mock_zabbix.proxygroup.get.assert_called_once()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_sync_skips_proxygroups_for_zabbix_6(self, mock_api, mock_zabbix_api):
         """Test that sync does NOT fetch proxy groups for Zabbix 6."""
         self._setup_netbox_mock(mock_api)
 
-        mock_zabbix = MagicMock()
-        mock_zabbix_api.return_value = mock_zabbix
-        mock_zabbix.version = "6.0"
-        mock_zabbix.hostgroup.get.return_value = []
-        mock_zabbix.template.get.return_value = []
-        mock_zabbix.proxy.get.return_value = []
+        mock_zabbix = zabbix_mock(mock_zabbix_api, version="6.0.0")
 
         syncer = Sync()
         syncer.connect(
@@ -1281,19 +1292,15 @@ class TestSyncProxyNameSanitization(unittest.TestCase):
         return mock_netbox
 
     @patch("netbox_zabbix_sync.modules.core.proxy_prepper")
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_sync_renames_host_to_name_for_zabbix_6_proxies(
         self, mock_api, mock_zabbix_api, mock_proxy_prepper
     ):
         """Test that for Zabbix 6, proxy 'host' field is renamed to 'name'."""
         self._setup_netbox_mock(mock_api)
 
-        mock_zabbix = MagicMock()
-        mock_zabbix_api.return_value = mock_zabbix
-        mock_zabbix.version = "6.0"
-        mock_zabbix.hostgroup.get.return_value = []
-        mock_zabbix.template.get.return_value = []
+        mock_zabbix = zabbix_mock(mock_zabbix_api, version="6.0.0")
         # Zabbix 6 returns 'host' field
         mock_zabbix.proxy.get.return_value = [
             {"proxyid": "1", "host": "proxy1"},
@@ -1322,6 +1329,9 @@ class TestSyncProxyNameSanitization(unittest.TestCase):
 
 
 class TestDeviceHandeling(unittest.TestCase):
+    def setUp(self):
+        self.netbox = FakeNetBox()
+
     """
     Tests several devices which can be synced to Zabbix.
     This class contains a lot of data in order to validate proper handling of different device types and configurations.
@@ -1356,8 +1366,8 @@ class TestDeviceHandeling(unittest.TestCase):
         mock_zabbix.host.create.return_value = {"hostids": ["1"]}
         return mock_zabbix
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_sync_cluster_where_device_is_primary(self, mock_api, mock_zabbix_api):
         """Test that sync properly handles a device that is the primary in a virtual chassis."""
         # Create a device that is part of a virtual chassis and is the primary
@@ -1407,8 +1417,45 @@ class TestDeviceHandeling(unittest.TestCase):
         self.assertEqual(create_call_kwargs["host"], "SW01.example.com")
         self.assertEqual(device.name, "SW01N0")
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
+    def test_sync_cluster_failover_keeps_existing_host(self, mock_api, mock_zabbix_api):
+        """After a failover the new primary takes over the Zabbix host of the former primary."""
+        virtual_chassis = self.netbox.virtual_chassis("SW01", master=2)
+        new_primary = self.netbox.device(
+            "SW01N1", id=2, virtual_chassis=virtual_chassis
+        )
+        former_primary = self.netbox.device(
+            "SW01N0",
+            id=1,
+            custom_fields={"zabbix_hostid": 42},
+            virtual_chassis=virtual_chassis,
+        )
+
+        mock_netbox = netbox_mock(mock_api, self.netbox)
+        mock_netbox.dcim.devices.filter.side_effect = lambda **kwargs: (
+            [new_primary, former_primary]
+            if "virtual_chassis_id" in kwargs
+            else [new_primary]
+        )
+        mock_zabbix = zabbix_mock(mock_zabbix_api)
+
+        syncer = Sync({"clustering": True})
+        connect(syncer)
+        syncer.start()
+
+        mock_zabbix.host.create.assert_not_called()
+        # The ID is moved in NetBox, not just on the local objects
+        self.assertEqual(
+            self.netbox.patches,
+            [
+                (new_primary.url, {"custom_fields": {"zabbix_hostid": 42}}),
+                (former_primary.url, {"custom_fields": {"zabbix_hostid": None}}),
+            ],
+        )
+
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_sync_cluster_where_device_is_not_primary(self, mock_api, mock_zabbix_api):
         """Test that a non-primary cluster member is skipped and not created in Zabbix."""
         # vc_master.id (2) differs from device.id (1) → device is secondary
@@ -1448,8 +1495,56 @@ class TestDeviceHandeling(unittest.TestCase):
         # Secondary cluster member must be skipped — no host should be created
         mock_zabbix.host.create.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
+    def test_removal_state_secondary_cluster_member_is_not_deleted(
+        self, mock_api, mock_zabbix_api
+    ):
+        """A secondary member's Zabbix ID can belong to the cluster host, so it is kept."""
+        virtual_chassis = self.netbox.virtual_chassis("SW01", master=2)
+        device = self.netbox.device(
+            "SW01N0",
+            id=1,
+            status="Decommissioning",
+            custom_fields={"zabbix_hostid": 42},
+            virtual_chassis=virtual_chassis,
+        )
+        netbox_mock(mock_api, self.netbox, devices=[device])
+        mock_zabbix = zabbix_mock(mock_zabbix_api)
+        mock_zabbix.host.get.return_value = [{"hostid": "42"}]
+
+        syncer = Sync({"clustering": True})
+        connect(syncer)
+        syncer.start()
+
+        mock_zabbix.host.delete.assert_not_called()
+
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
+    def test_removal_state_primary_cluster_member_is_deleted(
+        self, mock_api, mock_zabbix_api
+    ):
+        """The primary member in a removal state is still deleted."""
+        virtual_chassis = self.netbox.virtual_chassis("SW01", master=1)
+        device = self.netbox.device(
+            "SW01N0",
+            id=1,
+            status="Decommissioning",
+            custom_fields={"zabbix_hostid": 42},
+            virtual_chassis=virtual_chassis,
+        )
+        netbox_mock(mock_api, self.netbox, devices=[device])
+        mock_zabbix = zabbix_mock(mock_zabbix_api)
+        mock_zabbix.host.get.return_value = [{"hostid": "42"}]
+
+        syncer = Sync({"clustering": True})
+        connect(syncer)
+        syncer.start()
+
+        mock_zabbix.host.delete.assert_called_once_with(42)
+
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_templates_from_config_context(self, mock_api, mock_zabbix_api):
         """Test that templates_config_context=True uses the config context template."""
         device = MockNetboxDevice(
@@ -1488,8 +1583,8 @@ class TestDeviceHandeling(unittest.TestCase):
         create_call_kwargs = mock_zabbix.host.create.call_args.kwargs
         self.assertEqual(create_call_kwargs["templates"], [{"templateid": "2"}])
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_templates_config_context_overrule(self, mock_api, mock_zabbix_api):
         """Test that templates_config_context_overrule=True prefers config context over custom field.
 
@@ -1538,8 +1633,8 @@ class TestDeviceHandeling(unittest.TestCase):
         # Verify the custom field template was NOT used
         self.assertNotIn({"templateid": "1"}, create_call_kwargs["templates"])
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_config_context_oob_creates_primary_and_oob(
         self, mock_api, mock_zabbix_api
     ):
@@ -1653,8 +1748,8 @@ class TestDeviceHandeling(unittest.TestCase):
             {"{$OOB}": "mgmt-vmhost1"},
         )
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_config_context_oob_skip_missing_oob_ip(self, mock_api, mock_zabbix_api):
         """A missing oob_ip skips only the OOB import."""
         device = MockNetboxDevice(
@@ -1691,8 +1786,8 @@ class TestDeviceHandeling(unittest.TestCase):
         mock_zabbix.host.create.assert_called_once()
         self.assertEqual(mock_zabbix.host.create.call_args.kwargs["host"], "Router01")
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_config_context_oob_default_suffix(self, mock_api, mock_zabbix_api):
         """An OOB import defaults to a -oob hostname suffix."""
         oob_ip = MagicMock()
@@ -1734,8 +1829,81 @@ class TestDeviceHandeling(unittest.TestCase):
             mock_zabbix.host.create.call_args_list[1].kwargs["host"], "Router01-oob"
         )
 
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
+    def test_device_oob_ip_only(self, mock_api, mock_zabbix_api):
+        """Test that an device without a primary IP address is still created with its oob IP address."""
+        oob = self.netbox.ip_address("172.17.1.1/24")
+
+        device = self.netbox.device(id=1, name="Router01", primary_ip=None, oob_ip=oob)
+
+        netbox_mock(mock_api, self.netbox, devices=[device])
+
+        mock_zabbix = zabbix_mock(mock_zabbix_api)
+
+        syncer = Sync({"oob_sync": True})
+        connect(syncer)
+        syncer.start()
+
+        mock_zabbix.host.create.assert_called_once()
+        create_call_kwargs = mock_zabbix.host.create.call_args.kwargs
+        self.assertEqual(
+            create_call_kwargs["interfaces"][0],
+            {
+                "details": {
+                    "bulk": "1",
+                    "community": "{$SNMP_COMMUNITY}",
+                    "version": "2",
+                },
+                "dns": "",
+                "ip": "172.17.1.1",
+                "main": "1",
+                "port": "161",
+                "type": "2",
+                "useip": "1",
+            },
+        )
+
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
+    def test_device_dns_name_only(self, mock_api, mock_zabbix_api):
+        """Test that an device without a primary IP address is still created with its oob IP address."""
+        ip_address = self.netbox.ip_address("", dns_name="router01.example.com")
+
+        device = self.netbox.device(id=1, name="Router01", primary_ip=ip_address)
+
+        netbox_mock(mock_api, self.netbox, devices=[device])
+
+        mock_zabbix = zabbix_mock(mock_zabbix_api)
+
+        syncer = Sync()
+        connect(syncer)
+        syncer.start()
+
+        mock_zabbix.host.create.assert_called_once()
+        create_call_kwargs = mock_zabbix.host.create.call_args.kwargs
+        self.assertEqual(
+            create_call_kwargs["interfaces"][0],
+            {
+                "details": {
+                    "bulk": "1",
+                    "community": "{$SNMP_COMMUNITY}",
+                    "version": "2",
+                },
+                "dns": "router01.example.com",
+                "ip": "",
+                "main": "1",
+                "port": "161",
+                "type": "2",
+                "useip": "0",
+            },
+        )
+
 
 class TestDeviceStatusHandling(unittest.TestCase):
+    def setUp(self):
+        self.netbox = FakeNetBox()
+
     """
     Tests device status handling during NetBox to Zabbix synchronization.
 
@@ -1831,8 +1999,8 @@ class TestDeviceStatusHandling(unittest.TestCase):
     # ------------------------------------------------------------------
     # Scenario 1: Active device, not yet in Zabbix → created enabled (status=0)
     # ------------------------------------------------------------------
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_active_device_not_in_zabbix_is_created(self, mock_api, mock_zabbix_api):
         """Active device not yet synced to Zabbix should be created with status enabled (0)."""
         device = MockNetboxDevice(
@@ -1857,8 +2025,48 @@ class TestDeviceStatusHandling(unittest.TestCase):
         self.assertEqual(create_kwargs["host"], "test-device")
         self.assertEqual(create_kwargs["status"], 0)
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
+    def test_host_id_save_failure_is_reported_without_aborting_sync(
+        self, mock_api, mock_zabbix_api
+    ):
+        """A successful Zabbix create with failed NetBox write-back stays reportable."""
+        device = MockNetboxDevice(
+            name="test-device", status_label="Active", zabbix_hostid=None
+        )
+        response = MagicMock()
+        response.status_code = 400
+        response.reason = "Bad Request"
+        response.json.return_value = {"custom_fields": ["Invalid host ID."]}
+        response.request.body = b'{"custom_fields":{"zabbix_hostid":1}}'
+        response.url = "http://netbox.local/api/dcim/devices/1/"
+        response.text = str(response.json.return_value)
+        self._setup_netbox_mock(mock_api, devices=[device])
+        mock_zabbix = self._setup_zabbix_mock(mock_zabbix_api)
+
+        syncer = Sync()
+        syncer.connect(
+            "http://netbox.local",
+            "nb_token",
+            "http://zabbix.local",
+            "user",
+            "pass",
+            None,
+        )
+        with patch.object(device, "save", side_effect=NetboxRequestError(response)):
+            syncer.start()
+
+        mock_zabbix.host.create.assert_called_once()
+        self.assertIsNone(device.custom_fields["zabbix_hostid"])
+        summary = syncer.last_unsynced_summary
+        assert summary is not None
+        self.assertEqual(
+            summary.failures["external NetBox or Zabbix sync error"],
+            ["Device test-device"],
+        )
+
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_device_creation_includes_additional_interface(
         self, mock_api, mock_zabbix_api
     ):
@@ -1899,8 +2107,8 @@ class TestDeviceStatusHandling(unittest.TestCase):
     # Scenario 2: Active device, already in Zabbix → consistency check,
     #             Zabbix status matches → no updates
     # ------------------------------------------------------------------
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_active_device_in_zabbix_is_consistent(self, mock_api, mock_zabbix_api):
         """Active device already in Zabbix with matching status should require no updates."""
         device = MockNetboxDevice(
@@ -1926,8 +2134,8 @@ class TestDeviceStatusHandling(unittest.TestCase):
         mock_zabbix.host.create.assert_not_called()
         mock_zabbix.host.update.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_existing_device_gets_additional_agent_interface(
         self, mock_api, mock_zabbix_api
     ):
@@ -1990,8 +2198,8 @@ class TestDeviceStatusHandling(unittest.TestCase):
             ],
         )
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_missing_device_host_id_is_cleared_and_recreated(
         self, mock_api, mock_zabbix_api
     ):
@@ -2016,8 +2224,8 @@ class TestDeviceStatusHandling(unittest.TestCase):
         mock_zabbix.host.create.assert_called_once()
         self.assertEqual(device.custom_fields["zabbix_hostid"], 1)
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_api_metadata_does_not_trigger_group_or_macro_updates(
         self, mock_api, mock_zabbix_api
     ):
@@ -2058,8 +2266,8 @@ class TestDeviceStatusHandling(unittest.TestCase):
 
         mock_zabbix.host.update.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_template_update_omits_template_link_type(self, mock_api, mock_zabbix_api):
         """Template unlink requests contain only fields accepted by host.update."""
         device = MockNetboxDevice(
@@ -2172,8 +2380,8 @@ class TestDeviceStatusHandling(unittest.TestCase):
         syncer.start()
         return mock_zabbix
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_interface_is_added_before_dependent_template(
         self, mock_api, mock_zabbix_api
     ):
@@ -2204,8 +2412,8 @@ class TestDeviceStatusHandling(unittest.TestCase):
             "2",
         )
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_old_interface_is_removed_after_dependent_template(
         self, mock_api, mock_zabbix_api
     ):
@@ -2235,8 +2443,8 @@ class TestDeviceStatusHandling(unittest.TestCase):
             "2",
         )
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_interface_type_change_moves_linked_items_when_template_is_in_sync(
         self, mock_api, mock_zabbix_api
     ):
@@ -2288,8 +2496,8 @@ class TestDeviceStatusHandling(unittest.TestCase):
             mock_zabbix.mock_calls.index(call.host.update(**updates[1].kwargs)),
         )
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_interface_cleanup_stops_when_template_update_fails(
         self, mock_api, mock_zabbix_api
     ):
@@ -2312,8 +2520,8 @@ class TestDeviceStatusHandling(unittest.TestCase):
     # ------------------------------------------------------------------
     # Scenario 3: Staged device, not yet in Zabbix → created disabled (status=1)
     # ------------------------------------------------------------------
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_staged_device_not_in_zabbix_is_created_disabled(
         self, mock_api, mock_zabbix_api
     ):
@@ -2342,8 +2550,8 @@ class TestDeviceStatusHandling(unittest.TestCase):
     # ------------------------------------------------------------------
     # Scenario 4: Staged device, already in Zabbix as disabled → no update needed
     # ------------------------------------------------------------------
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_staged_device_in_zabbix_is_consistent(self, mock_api, mock_zabbix_api):
         """Staged device already in Zabbix as disabled should pass consistency check with no updates."""
         device = MockNetboxDevice(
@@ -2370,8 +2578,8 @@ class TestDeviceStatusHandling(unittest.TestCase):
     # ------------------------------------------------------------------
     # Scenario 5: Decommissioning device, not in Zabbix → skipped (no create, no delete)
     # ------------------------------------------------------------------
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_decommissioning_device_not_in_zabbix_is_skipped(
         self, mock_api, mock_zabbix_api
     ):
@@ -2399,8 +2607,8 @@ class TestDeviceStatusHandling(unittest.TestCase):
     # ------------------------------------------------------------------
     # Scenario 6: Decommissioning device, already in Zabbix → cleanup (host deleted)
     # ------------------------------------------------------------------
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_decommissioning_device_in_zabbix_is_deleted(
         self, mock_api, mock_zabbix_api
     ):
@@ -2426,11 +2634,57 @@ class TestDeviceStatusHandling(unittest.TestCase):
 
         mock_zabbix.host.delete.assert_called_once_with(42)
 
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
+    def test_decommissioning_device_without_primary_ip_is_deleted(
+        self, mock_api, mock_zabbix_api
+    ):
+        """Removal does not require a primary IP (#155)."""
+        device = self.netbox.device(
+            name="test-device",
+            status="Decommissioning",
+            custom_fields={"zabbix_hostid": 42},
+            primary_ip=None,
+        )
+        netbox_mock(mock_api, self.netbox, devices=[device])
+        mock_zabbix = zabbix_mock(mock_zabbix_api)
+        mock_zabbix.host.get.return_value = [{"hostid": "42"}]
+
+        syncer = Sync()
+        connect(syncer)
+        syncer.start()
+
+        mock_zabbix.host.delete.assert_called_once_with(42)
+
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
+    def test_active_device_without_primary_ip_is_still_skipped(
+        self, mock_api, mock_zabbix_api
+    ):
+        """Without a removal status a missing IP still skips the host."""
+        device = self.netbox.device(
+            name="test-device",
+            status="Active",
+            custom_fields={"zabbix_hostid": 42},
+            primary_ip=None,
+        )
+        netbox_mock(mock_api, self.netbox, devices=[device])
+        mock_zabbix = zabbix_mock(mock_zabbix_api)
+        mock_zabbix.host.get.return_value = zabbix_host()
+
+        syncer = Sync()
+        connect(syncer)
+        syncer.start()
+
+        mock_zabbix.host.delete.assert_not_called()
+        mock_zabbix.host.create.assert_not_called()
+        mock_zabbix.host.update.assert_not_called()
+
     # ------------------------------------------------------------------
     # Scenario 7: Active device, Zabbix host is disabled → re-enable via consistency check
     # ------------------------------------------------------------------
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_active_device_disabled_in_zabbix_is_enabled(
         self, mock_api, mock_zabbix_api
     ):
@@ -2459,8 +2713,8 @@ class TestDeviceStatusHandling(unittest.TestCase):
     # ------------------------------------------------------------------
     # Scenario 8: Failed device, Zabbix host is enabled → disable via consistency check
     # ------------------------------------------------------------------
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_failed_device_enabled_in_zabbix_is_disabled(
         self, mock_api, mock_zabbix_api
     ):
@@ -2488,6 +2742,9 @@ class TestDeviceStatusHandling(unittest.TestCase):
 
 
 class TestVMStatusHandling(unittest.TestCase):
+    def setUp(self):
+        self.netbox = FakeNetBox()
+
     """
     Mirrors TestDeviceStatusHandling for VirtualMachine objects.
 
@@ -2569,8 +2826,8 @@ class TestVMStatusHandling(unittest.TestCase):
     # ------------------------------------------------------------------
     # Scenario 1: Active VM, not yet in Zabbix → created enabled (status=0)
     # ------------------------------------------------------------------
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_active_vm_not_in_zabbix_is_created(self, mock_api, mock_zabbix_api):
         """Active VM not yet synced to Zabbix should be created with status enabled (0)."""
         vm = MockNetboxVM(name="test-vm", status_label="Active", zabbix_hostid=None)
@@ -2594,8 +2851,8 @@ class TestVMStatusHandling(unittest.TestCase):
         self.assertEqual(create_kwargs["host"], "test-vm.example.com")
         self.assertEqual(create_kwargs["status"], 0)
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_site_less_vm_with_additional_interface_uses_fallback_group(
         self, mock_api, mock_zabbix_api
     ):
@@ -2637,8 +2894,8 @@ class TestVMStatusHandling(unittest.TestCase):
             ["192.168.1.1", "127.0.0.1"],
         )
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_linked_site_less_vm_uses_existing_fallback_group(
         self, mock_api, mock_zabbix_api
     ):
@@ -2675,8 +2932,8 @@ class TestVMStatusHandling(unittest.TestCase):
         mock_zabbix.hostgroup.create.assert_not_called()
         mock_zabbix.host.update.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_ipless_vm_is_created_without_interfaces(self, mock_api, mock_zabbix_api):
         """An IP-less VM can be created for interface-free checks such as HTTP."""
         vm = MockNetboxVM(
@@ -2708,8 +2965,8 @@ class TestVMStatusHandling(unittest.TestCase):
     # ------------------------------------------------------------------
     # Scenario 2: Active VM, already in Zabbix → consistency check, no update
     # ------------------------------------------------------------------
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_active_vm_in_zabbix_is_consistent(self, mock_api, mock_zabbix_api):
         """Active VM already in Zabbix with matching status should require no updates."""
         vm = MockNetboxVM(name="test-vm", status_label="Active", zabbix_hostid=42)
@@ -2731,8 +2988,8 @@ class TestVMStatusHandling(unittest.TestCase):
         mock_zabbix.host.create.assert_not_called()
         mock_zabbix.host.update.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_missing_vm_host_id_is_cleared_and_recreated(
         self, mock_api, mock_zabbix_api
     ):
@@ -2755,8 +3012,8 @@ class TestVMStatusHandling(unittest.TestCase):
         mock_zabbix.host.create.assert_called_once()
         self.assertEqual(vm.custom_fields["zabbix_hostid"], 1)
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_ipless_vm_without_interfaces_is_consistent(
         self, mock_api, mock_zabbix_api
     ):
@@ -2782,8 +3039,8 @@ class TestVMStatusHandling(unittest.TestCase):
 
         mock_zabbix.host.update.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_ipless_vm_removes_existing_interfaces(self, mock_api, mock_zabbix_api):
         """An IP-less VM removes interfaces left from a former primary IP."""
         vm = MockNetboxVM(name="http-app", zabbix_hostid=42)
@@ -2810,8 +3067,8 @@ class TestVMStatusHandling(unittest.TestCase):
     # ------------------------------------------------------------------
     # Scenario 3: Staged VM, not yet in Zabbix → created disabled (status=1)
     # ------------------------------------------------------------------
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_staged_vm_not_in_zabbix_is_created_disabled(
         self, mock_api, mock_zabbix_api
     ):
@@ -2838,8 +3095,8 @@ class TestVMStatusHandling(unittest.TestCase):
     # ------------------------------------------------------------------
     # Scenario 4: Staged VM, already in Zabbix as disabled → no update needed
     # ------------------------------------------------------------------
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_staged_vm_in_zabbix_is_consistent(self, mock_api, mock_zabbix_api):
         """Staged VM already in Zabbix as disabled should pass consistency check with no updates."""
         vm = MockNetboxVM(name="test-vm", status_label="Staged", zabbix_hostid=42)
@@ -2864,8 +3121,8 @@ class TestVMStatusHandling(unittest.TestCase):
     # ------------------------------------------------------------------
     # Scenario 5: Decommissioning VM, not in Zabbix → skipped (no create, no delete)
     # ------------------------------------------------------------------
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_decommissioning_vm_not_in_zabbix_is_skipped(
         self, mock_api, mock_zabbix_api
     ):
@@ -2893,8 +3150,8 @@ class TestVMStatusHandling(unittest.TestCase):
     # ------------------------------------------------------------------
     # Scenario 6: Decommissioning VM, already in Zabbix → cleanup (host deleted)
     # ------------------------------------------------------------------
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_decommissioning_vm_in_zabbix_is_deleted(self, mock_api, mock_zabbix_api):
         """Decommissioning VM with a Zabbix ID should be deleted from Zabbix."""
         vm = MockNetboxVM(
@@ -2917,11 +3174,59 @@ class TestVMStatusHandling(unittest.TestCase):
 
         mock_zabbix.host.delete.assert_called_once_with(42)
 
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
+    def test_decommissioning_vm_without_primary_ip_is_deleted(
+        self, mock_api, mock_zabbix_api
+    ):
+        """Removal does not require a primary IP (#155)."""
+        vm = self.netbox.virtual_machine(
+            config_context=VM_CONTEXT,
+            name="test-vm",
+            status="Decommissioning",
+            custom_fields={"zabbix_hostid": 42},
+            primary_ip=None,
+        )
+        netbox_mock(mock_api, self.netbox, vms=[vm])
+        mock_zabbix = zabbix_mock(mock_zabbix_api)
+        mock_zabbix.host.get.return_value = [{"hostid": "42"}]
+
+        syncer = Sync(self._SYNC_CFG)
+        connect(syncer)
+        syncer.start()
+
+        mock_zabbix.host.delete.assert_called_once_with(42)
+
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
+    def test_active_vm_without_primary_ip_remains_syncable(
+        self, mock_api, mock_zabbix_api
+    ):
+        """Fork-supported interface-free VMs still reconcile non-interface state."""
+        vm = self.netbox.virtual_machine(
+            config_context=VM_CONTEXT,
+            name="test-vm",
+            status="Active",
+            custom_fields={"zabbix_hostid": 42},
+            primary_ip=None,
+        )
+        netbox_mock(mock_api, self.netbox, vms=[vm])
+        mock_zabbix = zabbix_mock(mock_zabbix_api)
+        mock_zabbix.host.get.return_value = zabbix_host("test-vm")
+
+        syncer = Sync(self._SYNC_CFG)
+        connect(syncer)
+        syncer.start()
+
+        mock_zabbix.host.delete.assert_not_called()
+        mock_zabbix.host.create.assert_not_called()
+        assert mock_zabbix.host.update.call_count > 0
+
     # ------------------------------------------------------------------
     # Scenario 7: Active VM, Zabbix host is disabled → re-enable via consistency check
     # ------------------------------------------------------------------
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_active_vm_disabled_in_zabbix_is_enabled(self, mock_api, mock_zabbix_api):
         """Active VM whose Zabbix host is disabled should be re-enabled by consistency check."""
         vm = MockNetboxVM(name="test-vm", status_label="Active", zabbix_hostid=42)
@@ -2945,8 +3250,8 @@ class TestVMStatusHandling(unittest.TestCase):
     # ------------------------------------------------------------------
     # Scenario 8: Failed VM, Zabbix host is enabled → disable via consistency check
     # ------------------------------------------------------------------
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_failed_vm_enabled_in_zabbix_is_disabled(self, mock_api, mock_zabbix_api):
         """Failed VM whose Zabbix host is enabled should be disabled by consistency check."""
         vm = MockNetboxVM(name="test-vm", status_label="Failed", zabbix_hostid=42)
@@ -3000,8 +3305,8 @@ class TestCombineFilters(unittest.TestCase):
         mock_zabbix.host.create.return_value = {"hostids": ["1"]}
         return mock_zabbix
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_filter_override_with_name_parameter(self, mock_api, mock_zabbix_api):
         """Test that method filter parameter overrides config filter for name.
 
@@ -3048,8 +3353,8 @@ class TestCombineFilters(unittest.TestCase):
         filter_call_kwargs = mock_netbox.dcim.devices.filter.call_args[1]
         self.assertEqual(filter_call_kwargs.get("name"), "Testdev02")
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_filter_override_site_parameter(self, mock_api, mock_zabbix_api):
         """Test that site filter override works correctly.
 
@@ -3096,8 +3401,8 @@ class TestCombineFilters(unittest.TestCase):
         filter_call_kwargs = mock_netbox.dcim.devices.filter.call_args[1]
         self.assertEqual(filter_call_kwargs.get("site"), "fra01")
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_config_filter_overridden_by_start_parameter(
         self, mock_api, mock_zabbix_api
     ):
@@ -3137,8 +3442,8 @@ class TestCombineFilters(unittest.TestCase):
         self.assertEqual(filter_call_kwargs.get("name"), "Testdev02")
         self.assertEqual(filter_call_kwargs.get("site"), "ams01")
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_vm_filter_override_with_method_parameter(self, mock_api, mock_zabbix_api):
         """Test that VM filter override works correctly.
 
@@ -3187,8 +3492,8 @@ class TestCombineFilters(unittest.TestCase):
         )
         self.assertEqual(filter_call_kwargs.get("name"), "vm-test")
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_multiple_filter_parameters_combined(self, mock_api, mock_zabbix_api):
         """Test that multiple filter parameters are correctly combined.
 
@@ -3356,8 +3661,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
 
         return get_host
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_adopt_existing_esxi_device_by_name(self, mock_api, mock_zabbix_api):
         """ESXi device with empty hostid should be adopted and synced as linked."""
         platform = MagicMock()
@@ -3391,8 +3696,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         mock_zabbix.host.create.assert_not_called()
         mock_zabbix.host.update.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_adopt_existing_esxi_device_by_short_name_matches_visible_fqdn(
         self, mock_api, mock_zabbix_api
     ):
@@ -3435,8 +3740,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         self.assertEqual(device.custom_fields["zabbix_hostid"], 77)
         mock_zabbix.host.create.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_adopt_existing_esxi_device_by_fqdn_matches_short_name(
         self, mock_api, mock_zabbix_api
     ):
@@ -3473,8 +3778,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         self.assertEqual(device.custom_fields["zabbix_hostid"], 77)
         mock_zabbix.host.create.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_fqdn_normalization_is_disabled_by_default(self, mock_api, mock_zabbix_api):
         """Without the option, adoption retains exact-name matching only."""
         platform = MagicMock()
@@ -3506,8 +3811,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
             any("search" in call.kwargs for call in mock_zabbix.host.get.call_args_list)
         )
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_fqdn_normalization_skips_ambiguous_short_name_matches(
         self, mock_api, mock_zabbix_api
     ):
@@ -3555,8 +3860,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         self.assertIsNone(device.custom_fields["zabbix_hostid"])
         mock_zabbix.host.create.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_esxi_dual_host_creates_dedicated_and_adopts_lld(
         self, mock_api, mock_zabbix_api
     ):
@@ -3638,8 +3943,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         }
         self.assertEqual(lld_update_keys, {frozenset({"macros"}), frozenset({"tags"})})
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_esxi_dual_host_skips_ambiguous_lld_match(self, mock_api, mock_zabbix_api):
         """An ambiguous LLD lookup must not prevent dedicated-host creation."""
         platform = MagicMock()
@@ -3715,8 +4020,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         mock_zabbix.host.create.assert_called_once()
         mock_zabbix.host.update.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_esxi_dual_host_only_enriches_stored_lld_metadata(
         self, mock_api, mock_zabbix_api
     ):
@@ -3755,8 +4060,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         mock_zabbix.host.create.assert_not_called()
         mock_zabbix.host.update.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_vmware_vm_dual_host_creates_dedicated_and_adopts_lld(
         self, mock_api, mock_zabbix_api
     ):
@@ -3842,8 +4147,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         }
         self.assertEqual(lld_update_keys, {frozenset({"macros"}), frozenset({"tags"})})
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_vmware_vm_dual_host_skips_unsafe_lld_matches(
         self, mock_api, mock_zabbix_api
     ):
@@ -3908,8 +4213,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         mock_zabbix.host.create.assert_called_once()
         mock_zabbix.host.update.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_vmware_vm_dual_host_skips_non_lld_match(self, mock_api, mock_zabbix_api):
         """A non-LLD candidate cannot be stored as the VMware discovery host."""
         platform = MagicMock()
@@ -3966,8 +4271,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         mock_zabbix.host.create.assert_called_once()
         mock_zabbix.host.update.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_vmware_vm_dual_host_only_enriches_stored_lld_metadata(
         self, mock_api, mock_zabbix_api
     ):
@@ -4014,8 +4319,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         mock_zabbix.host.create.assert_not_called()
         mock_zabbix.host.update.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_vmware_vm_dual_host_requires_configured_vm_field(
         self, mock_api, mock_zabbix_api
     ):
@@ -4054,8 +4359,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         mock_zabbix.host.create.assert_called_once()
         mock_zabbix.host.update.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_vmware_vm_dual_host_ignores_non_vmware_vms(
         self, mock_api, mock_zabbix_api
     ):
@@ -4096,8 +4401,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         mock_zabbix.host.create.assert_called_once()
         mock_zabbix.host.update.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_adoption_save_rejection_is_reported_per_device(
         self, mock_api, mock_zabbix_api
     ):
@@ -4157,8 +4462,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
             ["Device esxi-host-platform-conflict"],
         )
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_adopt_existing_esxi_vm_by_name(self, mock_api, mock_zabbix_api):
         """ESXi VM with empty hostid should be adopted and synced as linked."""
         platform = MagicMock()
@@ -4198,8 +4503,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         mock_zabbix.host.create.assert_not_called()
         mock_zabbix.host.update.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_lld_vm_preserves_same_name_automatic_macro(
         self, mock_api, mock_zabbix_api
     ):
@@ -4262,8 +4567,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
             )
         )
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_adopted_vmware_lld_vm_preserves_discovery_owned_fields(
         self, mock_api, mock_zabbix_api
     ):
@@ -4332,8 +4637,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         )
         mock_zabbix.hostprototype.get.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_adopted_vmware_lld_vm_syncs_groups_when_opted_in(
         self, mock_api, mock_zabbix_api
     ):
@@ -4381,8 +4686,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
             mock_zabbix.host.update.call_args_list,
         )
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_linked_lld_vm_skips_missing_netbox_group_and_syncs_tags(
         self, mock_api, mock_zabbix_api
     ):
@@ -4433,8 +4738,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         )
         mock_zabbix.hostgroup.create.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_adopted_non_lld_vm_reconciles_groups_by_default(
         self, mock_api, mock_zabbix_api
     ):
@@ -4479,8 +4784,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
             hostid=77, groups=[{"groupid": "1"}]
         )
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_adopt_existing_azure_vm_by_name(self, mock_api, mock_zabbix_api):
         """Azure VM with empty hostid should adopt a unique discovered host."""
         platform = MagicMock()
@@ -4528,8 +4833,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         mock_zabbix.host.create.assert_not_called()
         mock_zabbix.host.update.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_azure_resource_id_narrows_multiple_name_matches(
         self, mock_api, mock_zabbix_api
     ):
@@ -4596,8 +4901,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         self.assertEqual(vm.custom_fields["zabbix_hostid"], 78)
         mock_zabbix.host.create.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_non_azure_vm_not_adopted_with_azure_scope(self, mock_api, mock_zabbix_api):
         """Azure-only adoption should not adopt ordinary VMs."""
         platform = MagicMock()
@@ -4632,8 +4937,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         mock_zabbix.host.create.assert_called_once()
         self.assertEqual(vm.custom_fields["zabbix_hostid"], 1)
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_azure_discovered_vm_adoption_preserves_discovery_owned_fields(
         self, mock_api, mock_zabbix_api
     ):
@@ -4682,8 +4987,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         self.assertEqual(vm.custom_fields["zabbix_hostid"], 77)
         mock_zabbix.host.update.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_non_esxi_device_not_adopted(self, mock_api, mock_zabbix_api):
         """Non-ESXi device should continue create path when hostid is empty."""
         platform = MagicMock()
@@ -4711,8 +5016,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         mock_zabbix.host.create.assert_called_once()
         self.assertEqual(device.custom_fields["zabbix_hostid"], 1)
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_multiple_name_matches_are_not_adopted(self, mock_api, mock_zabbix_api):
         """Multiple name matches should skip adoption to avoid wrong links."""
         platform = MagicMock()
@@ -4748,8 +5053,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         self.assertIsNone(device.custom_fields["zabbix_hostid"])
         mock_zabbix.host.create.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_metadata_only_mode_skips_status_update_after_adoption(
         self, mock_api, mock_zabbix_api
     ):
@@ -4791,8 +5096,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         self.assertEqual(vm.custom_fields["zabbix_hostid"], 77)
         mock_zabbix.host.update.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_full_mode_keeps_status_sync_after_adoption(
         self, mock_api, mock_zabbix_api
     ):
@@ -4832,8 +5137,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
 
         mock_zabbix.host.update.assert_called_once_with(hostid=77, status="0")
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_vmware_vm_repairs_existing_primary_lld_link(
         self, mock_api, mock_zabbix_api
     ):
@@ -4884,8 +5189,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
             )
         )
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_decommissioning_vmware_lld_primary_link_is_preserved(
         self, mock_api, mock_zabbix_api
     ):
@@ -4927,8 +5232,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         mock_zabbix.host.delete.assert_not_called()
         mock_zabbix.host.create.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_dual_host_modes_adopt_existing_non_lld_primaries(
         self, mock_api, mock_zabbix_api
     ):
@@ -5012,8 +5317,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
                 self.assertEqual(nb_object.custom_fields[field_name], 77)
                 mock_zabbix.host.create.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_vmware_vm_does_not_overwrite_unsafe_lld_link(
         self, mock_api, mock_zabbix_api
     ):
@@ -5063,8 +5368,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
                     summary.intentional,
                 )
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_vmware_vm_save_failure_restores_both_host_links(
         self, mock_api, mock_zabbix_api
     ):
@@ -5119,8 +5424,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
             ["VM vmware-save-failure"],
         )
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_vmware_lld_match_is_not_adopted_as_primary_without_secondary_field(
         self, mock_api, mock_zabbix_api
     ):
@@ -5168,8 +5473,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         mock_zabbix.host.create.assert_called_once()
         mock_zabbix.host.update.assert_not_called()
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_lld_macro_update_preserves_discovery_macros_and_applies_clear_directive(
         self, mock_api, mock_zabbix_api
     ):
@@ -5262,8 +5567,8 @@ class TestAdoptExistingHosts(unittest.TestCase):
         self.assertTrue(all("automatic" not in macro for macro in macros))
         self.assertEqual(macros[0]["hostmacroid"], "400")
 
-    @patch("netbox_zabbix_sync.modules.core.ZabbixAPI")
-    @patch("netbox_zabbix_sync.modules.core.nbapi")
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
     def test_partial_context_clear_removes_only_named_manual_macro(
         self, mock_api, mock_zabbix_api
     ):
@@ -6231,3 +6536,48 @@ class TestUnsyncedObjectSummary(unittest.TestCase):
             [{"interfaceid": "91", "type": 2, "availability": 2}],
         )
         self.assertEqual(target["zabbix_only_usermacros"], [])
+
+
+class TestRoleTraversal(unittest.TestCase):
+    """traverse_roles reaches the hostgroup through the whole sync.
+
+    Sync.start() fetches dcim.device_roles once and hands it to every host;
+    a role nested two levels deep lands in Zabbix as its full path only when
+    the flag is on. The Zabbix fake serves exactly the expected group, so a
+    host linked to groupid 1 got the right name.
+    """
+
+    def setUp(self):
+        self.netbox = FakeNetBox()
+        network = self.netbox.role("Network")
+        switching = self.netbox.role("Switching", parent=network)
+        self.device = self.netbox.device(
+            "sw01", role=self.netbox.role("Access", parent=switching)
+        )
+
+    def sync(self, mock_api, mock_zabbix_api, traverse, expected_group):
+        netbox_mock(mock_api, self.netbox, devices=[self.device])
+        zabbix = zabbix_mock(mock_zabbix_api, hostgroup=expected_group)
+        syncer = Sync({"hostgroup_format": "role", "traverse_roles": traverse})
+        connect(syncer)
+        syncer.start()
+        return zabbix
+
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
+    def test_full_role_path_when_enabled(self, mock_api, mock_zabbix_api):
+        zabbix = self.sync(mock_api, mock_zabbix_api, True, "Network/Switching/Access")
+        mock_api.return_value.dcim.device_roles.all.assert_called_once_with()
+        # The leaf group exists; its parents are created so Zabbix shows a tree
+        created = {c.kwargs["name"] for c in zabbix.hostgroup.create.call_args_list}
+        self.assertEqual(created, {"Network", "Network/Switching"})
+        groups = zabbix.host.create.call_args.kwargs["groups"]
+        self.assertEqual(groups, [{"groupid": "1"}])
+
+    @patch("netbox_zabbix_sync.modules.core.RetryingZabbixAPI")
+    @patch("netbox_zabbix_sync.modules.core.RetryingNetBoxAPI")
+    def test_leaf_role_when_disabled(self, mock_api, mock_zabbix_api):
+        zabbix = self.sync(mock_api, mock_zabbix_api, False, "Access")
+        zabbix.hostgroup.create.assert_not_called()
+        groups = zabbix.host.create.call_args.kwargs["groups"]
+        self.assertEqual(groups, [{"groupid": "1"}])

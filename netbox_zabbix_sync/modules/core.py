@@ -12,11 +12,11 @@ from re import fullmatch
 from typing import Any, ClassVar, cast
 from urllib.parse import urlsplit, urlunsplit
 
-from pynetbox import api as nbapi
 from pynetbox.core.query import RequestError as NetBoxRequestError
 from requests.exceptions import ConnectionError as RequestsConnectionError
-from zabbix_utils import APIRequestError, ProcessingError, ZabbixAPI
+from zabbix_utils import APIRequestError, ProcessingError
 
+from netbox_zabbix_sync.modules.api_clients import RetryingNetBoxAPI, RetryingZabbixAPI
 from netbox_zabbix_sync.modules.azure_subscription import AzureSubscription
 from netbox_zabbix_sync.modules.device import (
     CLEANUP_INSTANCE_TAG,
@@ -38,11 +38,13 @@ from netbox_zabbix_sync.modules.settings import (
 from netbox_zabbix_sync.modules.status_journal import SyncStatusJournal
 from netbox_zabbix_sync.modules.status_report import SyncStatusReport
 from netbox_zabbix_sync.modules.tools import (
+    PROXY_GROUPS_MINIMUM_VERSION,
     convert_recordset,
     extend_ips,
     jinjafy_config_context,
     proxy_prepper,
     verify_hg_format,
+    zabbix_version,
 )
 from netbox_zabbix_sync.modules.virtual_machine import VirtualMachine
 
@@ -147,8 +149,8 @@ class Sync:
         :param self: Description
         :param config: Description
         """
-        self.netbox = None
-        self.zabbix = None
+        self.netbox: Any = None
+        self.zabbix: Any = None
         self.zabbix_host = None
         self.nb_version = None
         self.logger = logger if logger else get_logger()
@@ -799,7 +801,7 @@ class Sync:
     def _collect_report_zabbix_status(self, report):
         """Complete report status fields using final linked-host data."""
         report.refresh_from_models()
-        zabbix = cast(Any, self.zabbix)
+        zabbix = self.zabbix
 
         targets_missing_status = report.targets_missing_status()
         status_hostids = sorted(
@@ -908,7 +910,7 @@ class Sync:
             )
         else:
             SyncStatusJournal(
-                cast(Any, self.netbox).extras.journal_entries,
+                self.netbox.extras.journal_entries,
                 instance_id,
                 logger,
             ).write(report)
@@ -1322,6 +1324,7 @@ class Sync:
         netbox_journals,
         netbox_site_groups,
         netbox_regions,
+        netbox_roles,
         zabbix_groups,
         zabbix_templates,
         zabbix_proxy_list,
@@ -1348,7 +1351,10 @@ class Sync:
 
         def resolve_hostgroups():
             if vm.set_hostgroup(
-                self.config["vm_hostgroup_format"], netbox_site_groups, netbox_regions
+                self.config["vm_hostgroup_format"],
+                netbox_site_groups,
+                netbox_regions,
+                netbox_roles,
             ):
                 return True
             fallback_group = self.config["vm_hostgroup_fallback"]
@@ -1475,6 +1481,7 @@ class Sync:
         netbox_journals,
         netbox_site_groups,
         netbox_regions,
+        netbox_roles,
         zabbix_groups,
         zabbix_templates,
         zabbix_proxy_list,
@@ -1501,7 +1508,10 @@ class Sync:
 
         def resolve_hostgroups():
             return device.set_hostgroup(
-                device_config["hostgroup_format"], netbox_site_groups, netbox_regions
+                device_config["hostgroup_format"],
+                netbox_site_groups,
+                netbox_regions,
+                netbox_roles,
             )
 
         self._extend_site_properties(device, nb_device)
@@ -1544,6 +1554,12 @@ class Sync:
             # Check if device is primary or secondary
             if device.promote_primary_device():
                 logger.info("Host %s: is part of cluster and primary.", device.name)
+                if not device.zabbix_id:
+                    device.adopt_cluster_host(
+                        self.netbox.dcim.devices.filter(
+                            virtual_chassis_id=nb_device.virtual_chassis.id
+                        )
+                    )
             else:
                 # Device is secondary in cluster.
                 # Don't continue with this device.
@@ -1746,22 +1762,29 @@ class Sync:
         return True
 
     def connect(
-        self, nb_host, nb_token, zbx_host, zbx_user=None, zbx_pass=None, zbx_token=None
+        self,
+        nb_host,
+        nb_token,
+        zbx_host,
+        zbx_user=None,
+        zbx_pass=None,
+        zbx_token=None,
+        skip_version_check=False,
     ):
         """
-        Docstring for connect
+        Connect to NetBox and Zabbix APIs using provided credentials and settings.
 
-        :param self: Description
-        :param nb_host: Description
-        :param nb_token: Description
-        :param zbx_host: Description
-        :param zbx_user: Description
-        :param zbx_pass: Description
-        :param zbx_token: Description
+        :param nb_host: NetBox host URL
+        :param nb_token: NetBox API token
+        :param zbx_host: Zabbix host URL
+        :param zbx_user: Zabbix username
+        :param zbx_pass: Zabbix password
+        :param zbx_token: Zabbix API token
+        :param skip_version_check: Whether to skip version checking
         """
         self.zabbix_host = zbx_host
         # Initialize Netbox API connection
-        netbox = nbapi(nb_host, token=nb_token, threading=True)
+        netbox = RetryingNetBoxAPI(nb_host, token=nb_token, threading=True)
         try:
             # Get NetBox version
             nb_version = netbox.version
@@ -1800,12 +1823,21 @@ class Sync:
                 ssl_ctx.load_verify_locations(environ["REQUESTS_CA_BUNDLE"])
             if not zbx_token:
                 logger.debug("Using user/password authentication for Zabbix API.")
-                self.zabbix = ZabbixAPI(
-                    zbx_host, user=zbx_user, password=zbx_pass, ssl_context=ssl_ctx
+                self.zabbix = RetryingZabbixAPI(
+                    zbx_host,
+                    user=zbx_user,
+                    password=zbx_pass,
+                    ssl_context=ssl_ctx,
+                    skip_version_check=skip_version_check,
                 )
             else:
                 logger.debug("Using token authentication for Zabbix API.")
-                self.zabbix = ZabbixAPI(zbx_host, token=zbx_token, ssl_context=ssl_ctx)
+                self.zabbix = RetryingZabbixAPI(
+                    zbx_host,
+                    token=zbx_token,
+                    ssl_context=ssl_ctx,
+                    skip_version_check=skip_version_check,
+                )
             self.zabbix.check_auth()
             logger.debug("Zabbix version is %s.", self.zabbix.version)
         except (APIRequestError, ProcessingError) as zbx_error:
@@ -1868,18 +1900,19 @@ class Sync:
         device_cfs = []
         vm_cfs = []
         # Create API call to get all custom fields which are on the device objects
-        device_cfs = list(
-            self.netbox.extras.custom_fields.filter(
-                type=["text", "object", "select"], object_type="dcim.device"
+        if self.config["sync_devices"]:
+            device_cfs = list(
+                self.netbox.extras.custom_fields.filter(
+                    type=["text", "object", "select"], object_type="dcim.device"
+                )
             )
-        )
-        # Check if the provided Hostgroup layout is valid
-        verify_hg_format(
-            self.config["hostgroup_format"],
-            device_cfs=device_cfs,
-            hg_type="dev",
-            logger=logger,
-        )
+            # Check if the provided Hostgroup layout is valid
+            verify_hg_format(
+                self.config["hostgroup_format"],
+                device_cfs=device_cfs,
+                hg_type="dev",
+                logger=self.logger,
+            )
         if self.config["sync_vms"]:
             vm_cfs = list(
                 self.netbox.extras.custom_fields.filter(
@@ -1894,14 +1927,11 @@ class Sync:
                 logger=logger,
             )
         # Set API parameter mapping based on API version
-        proxy_name = "host" if str(self.zabbix.version) < "7" else "name"
-        # Get all Zabbix and NetBox data
-        dev_filter_combined = self._combine_filters(
-            self.config["nb_device_filter"], device_filter
+        proxy_name = (
+            "host"
+            if zabbix_version(self.zabbix.version) < PROXY_GROUPS_MINIMUM_VERSION
+            else "name"
         )
-        device_policy_filter = dict(dev_filter_combined)
-        if delta_cutoff is not None:
-            dev_filter_combined["last_updated__gte"] = delta_cutoff
         (
             device_context_filters,
             vm_context_filters,
@@ -1912,23 +1942,33 @@ class Sync:
             if delta_cutoff is not None
             else ([], [], False, False)
         )
-        (
-            netbox_devices,
-            all_netbox_devices,
-            custom_field_excluded_devices,
-        ) = self._collect_filtered_objects(
-            self.netbox.dcim.devices,
-            dev_filter_combined,
+        netbox_devices = []
+        all_netbox_devices = []
+        custom_field_excluded_devices = []
+        if self.config["sync_devices"]:
+            dev_filter_combined = self._combine_filters(
+                self.config["nb_device_filter"], device_filter
+            )
+            device_policy_filter = dict(dev_filter_combined)
+            if delta_cutoff is not None:
+                dev_filter_combined["last_updated__gte"] = delta_cutoff
             (
-                self.config["nb_custom_field_filter"],
-                self.config["nb_device_custom_field_filter"],
-            ),
-            "device",
-            delta=delta_sync,
-            policy_filters=device_policy_filter,
-            dependency_filters=device_context_filters,
-            dependency_unrestricted=device_context_unrestricted,
-        )
+                netbox_devices,
+                all_netbox_devices,
+                custom_field_excluded_devices,
+            ) = self._collect_filtered_objects(
+                self.netbox.dcim.devices,
+                dev_filter_combined,
+                (
+                    self.config["nb_custom_field_filter"],
+                    self.config["nb_device_custom_field_filter"],
+                ),
+                "device",
+                delta=delta_sync,
+                policy_filters=device_policy_filter,
+                dependency_filters=device_context_filters,
+                dependency_unrestricted=device_context_unrestricted,
+            )
         netbox_vms = []
         all_netbox_vms = []
         custom_field_excluded_vms = []
@@ -2135,26 +2175,24 @@ class Sync:
 
         netbox_site_groups = convert_recordset(self.netbox.dcim.site_groups.all())
         netbox_regions = convert_recordset(self.netbox.dcim.regions.all())
+        netbox_roles = convert_recordset(self.netbox.dcim.device_roles.all())
         netbox_journals = self.netbox.extras.journal_entries
-        zabbix_groups = self.zabbix.hostgroup.get(  # type: ignore
-            output=["groupid", "name"]
-        )
-        zabbix_templates = self.zabbix.template.get(  # type: ignore
-            output=["templateid", "name"]
-        )
-        zabbix_proxies = self.zabbix.proxy.get(  # type: ignore
-            output=["proxyid", proxy_name]
-        )
+        zabbix_groups = self.zabbix.hostgroup.get(output=["groupid", "name"])
+        zabbix_templates = self.zabbix.template.get(output=["templateid", "name"])
+        zabbix_proxies = self.zabbix.proxy.get(output=["proxyid", proxy_name])
+
         # Set empty list for proxy processing Zabbix <= 6
         zabbix_proxygroups = []
-        if str(self.zabbix.version) >= "7":
-            zabbix_proxygroups = self.zabbix.proxygroup.get(  # type: ignore
+        if zabbix_version(self.zabbix.version) >= PROXY_GROUPS_MINIMUM_VERSION:
+            zabbix_proxygroups = self.zabbix.proxygroup.get(
                 output=["proxy_groupid", "name"]
             )
+
         # Sanitize proxy data
         if proxy_name == "host":
             for proxy in zabbix_proxies:
                 proxy["name"] = proxy.pop("host")
+
         # Prepare list of all proxy and proxy_groups
         zabbix_proxy_list = proxy_prepper(zabbix_proxies, zabbix_proxygroups)
 
@@ -2185,6 +2223,7 @@ class Sync:
                     netbox_journals,
                     netbox_site_groups,
                     netbox_regions,
+                    netbox_roles,
                     zabbix_groups,
                     zabbix_templates,
                     zabbix_proxy_list,
@@ -2216,6 +2255,7 @@ class Sync:
                     netbox_journals,
                     netbox_site_groups,
                     netbox_regions,
+                    netbox_roles,
                     zabbix_groups,
                     zabbix_templates,
                     zabbix_proxy_list,
@@ -2245,6 +2285,7 @@ class Sync:
                         netbox_journals,
                         netbox_site_groups,
                         netbox_regions,
+                        netbox_roles,
                         zabbix_groups,
                         zabbix_templates,
                         zabbix_proxy_list,

@@ -7,7 +7,7 @@ from typing import Any
 
 from netbox_zabbix_sync.modules.exceptions import InterfaceConfigError
 
-DEFAULT_PORTS = {1: 10050, 2: 161, 3: 623, 4: 12345}
+DEFAULT_PORTS = {0: 0, 1: 10050, 2: 161, 3: 623, 4: 12345}
 SNMP_INTERFACE_TYPE = 2
 IPMI_INTERFACE_TYPE = 3
 
@@ -35,22 +35,22 @@ class ZabbixInterface:
     def _interface_type(value):
         """Normalize and validate a Zabbix interface type."""
         if isinstance(value, bool):
-            raise InterfaceConfigError("Interface type must be an integer from 1 to 4.")
-        type_names = {"agent": 1, "snmp": 2, "ipmi": 3, "jmx": 4}
+            raise InterfaceConfigError("Interface type must be an integer from 0 to 4.")
+        type_names = {"none": 0, "agent": 1, "snmp": 2, "ipmi": 3, "jmx": 4}
         if isinstance(value, str) and value.strip().lower() in type_names:
             return type_names[value.strip().lower()]
         try:
             interface_type = int(value)
         except (OverflowError, TypeError, ValueError) as e:
             raise InterfaceConfigError(
-                "Interface type must be an integer from 1 to 4."
+                "Interface type must be an integer from 0 to 4."
             ) from e
         if (
             str(value).strip() != str(interface_type)
             or interface_type not in DEFAULT_PORTS
         ):
             raise InterfaceConfigError(
-                f"Unsupported interface type '{value}'. Supported types are 1 to 4."
+                f"Unsupported interface type '{value}'. Supported types are 0 to 4."
             )
         return interface_type
 
@@ -76,7 +76,7 @@ class ZabbixInterface:
 
     def get_context(self):
         """check if NetBox custom context has been defined."""
-        int_types = {"agent": 1, "snmp": 2, "ipmi": 3, "jmx": 4}
+        int_types = {"none": 0, "agent": 1, "snmp": 2, "ipmi": 3, "jmx": 4}
         int_type = "interface_type"
         int_port = "interface_port"
         max_port = 65536
@@ -99,7 +99,7 @@ class ZabbixInterface:
             return False
         configured_type = str(zabbix[int_type]).strip()
         # Use valid integer for type if set
-        if configured_type.isdigit() and (0 < int(configured_type) < max_type):
+        if configured_type.isdigit() and (0 <= int(configured_type) < max_type):
             self.interface["type"] = zabbix[int_type]
         # Otherwise, convert string to type integer
         elif configured_type.lower() in int_types:
@@ -112,7 +112,9 @@ class ZabbixInterface:
             self._set_default_port()
             return True
         # Otherwise, validate Config Context port value
-        elif str(zabbix[int_port]).isdigit() and (0 < int(zabbix[int_port]) < max_port):
+        elif str(zabbix[int_port]).isdigit() and (
+            0 <= int(zabbix[int_port]) < max_port
+        ):
             self.interface["port"] = str(zabbix[int_port])
             return True
         else:

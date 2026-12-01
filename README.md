@@ -491,13 +491,13 @@ discovery (for example VMware LLD).
 
 ```python
 adopt_existing_hosts = True
-adopt_scope = "esxi"           # "esxi", "azure", "cloud", or "all"
-adopt_for_vms = True           # include VMs in adoption scope checks
-adopt_enrich_mode = "full"     # "full" or "metadata_only"
+adopt_scope = "esxi"  # "esxi", "azure", "cloud", or "all"
+adopt_for_vms = True  # include VMs in adoption scope checks
+adopt_enrich_mode = "full"  # "full" or "metadata_only"
 adopt_fqdn_normalization = False  # match FQDNs with short names during adoption
-esxi_adopted_hostid_cf = ""    # optional device CF for a vSphere LLD host ID
+esxi_adopted_hostid_cf = ""  # optional device CF for a vSphere LLD host ID
 vmware_vm_adopted_hostid_cf = ""  # optional VM CF for a VMware VM Discovery host ID
-sync_lld_hostgroups = False    # preserve all existing groups on LLD hosts
+sync_lld_hostgroups = False  # preserve all existing groups on LLD hosts
 ```
 
 Behavior:
@@ -587,7 +587,7 @@ adopt_for_vms = True
 adopt_enrich_mode = "metadata_only"
 azure_vm_platform_keywords = ["azure"]
 azure_vm_discovered_templates = ["Azure Virtual Machine by HTTP"]
-azure_vm_resource_id_cf = ""   # optional NetBox VM custom field
+azure_vm_resource_id_cf = ""  # optional NetBox VM custom field
 ```
 
 `adopt_enrich_mode` controls post-adoption sync:
@@ -994,8 +994,8 @@ The value for the tag can be set to 'name', 'display', or 'slug', which refers t
 property of the NetBox tag object that will be used as the value in Zabbix.
 
 ```python
-tag_name = 'NetBox'
-tag_value = 'name'
+tag_name = "NetBox"
+tag_value = "name"
 ```
 
 #### Config context
@@ -1025,13 +1025,9 @@ NetBox field can also be used as input for tags, just like inventory and usermac
 To enable syncing from fields, make sure to configure a `device_tag_map` and/or a `vm_tag_map`.
 
 ```python
-device_tag_map = {"site/name": "site",
-                  "rack/name": "rack",
-                  "platform/name": "target"}
+device_tag_map = {"site/name": "site", "rack/name": "rack", "platform/name": "target"}
 
-vm_tag_map = {"site/name": "site",
-              "cluster/name": "cluster",
-              "platform/name": "target"}
+vm_tag_map = {"site/name": "site", "cluster/name": "cluster", "platform/name": "target"}
 ```
 
 To turn off field syncing, set the maps to empty dictionaries:
@@ -1175,14 +1171,18 @@ For example:
 
 ```python
 usermacro_sync = True
-device_usermacro_map = {"serial": "{$HW_SERIAL}",
-                        "role/name": "{$DEV_ROLE}",
-                        "url": "{$NB_URL}",
-                        "id": "{$NB_ID}"}
-vm_usermacro_map = {"memory": "{$TOTAL_MEMORY}",
-                    "role/name": "{$DEV_ROLE}",
-                    "url": "{$NB_URL}",
-                    "id": "{$NB_ID}"}
+device_usermacro_map = {
+    "serial": "{$HW_SERIAL}",
+    "role/name": "{$DEV_ROLE}",
+    "url": "{$NB_URL}",
+    "id": "{$NB_ID}",
+}
+vm_usermacro_map = {
+    "memory": "{$TOTAL_MEMORY}",
+    "role/name": "{$DEV_ROLE}",
+    "url": "{$NB_URL}",
+    "id": "{$NB_ID}",
+}
 ```
 
 ### TLS encryption

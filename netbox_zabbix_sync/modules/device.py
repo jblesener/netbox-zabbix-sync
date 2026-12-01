@@ -25,9 +25,11 @@ from netbox_zabbix_sync.modules.interface import ZabbixInterface
 from netbox_zabbix_sync.modules.settings import load_config
 from netbox_zabbix_sync.modules.tags import ZabbixTags
 from netbox_zabbix_sync.modules.tools import (
+    PROXY_GROUPS_MINIMUM_VERSION,
     cf_to_string,
     field_mapper,
     sanatize_log_output,
+    zabbix_version,
 )
 from netbox_zabbix_sync.modules.usermacros import ZabbixUsermacros
 
@@ -257,8 +259,23 @@ class PhysicalDevice(Host):
         if self.nb.primary_ip:
             self.cidr = self.nb.primary_ip.address
             self.ip = self.cidr.split("/")[0]
-        elif self._requires_primary_ip() and not (context_ip or context_dns):
-            e = f"Host {self.name}: no primary IP."
+        elif (
+            self._requires_primary_ip()
+            and self.status not in self.config["zabbix_device_removal"]
+            and not (
+                context_ip
+                or context_dns
+                or (
+                    self.config.get("oob_sync")
+                    and (
+                        getattr(self.nb, "oob_ip", None)
+                        or zabbix_context.get("oob_interface_ip")
+                        or zabbix_context.get("oob_interface_dns")
+                    )
+                )
+            )
+        ):
+            e = f"Host {self.name}: no primary IP or OOB interface."
             self.logger.warning(e)
             raise SyncInventoryError(e)
         else:
@@ -340,7 +357,7 @@ class PhysicalDevice(Host):
             return False
         return bool(fullmatch(r"[A-Za-z0-9._ -]+", hostname))
 
-    def set_hostgroup(self, hg_format, nb_site_groups, nb_regions):
+    def set_hostgroup(self, hg_format, nb_site_groups, nb_regions, nb_roles):
         """Set the hostgroup for this device"""
         # Create new Hostgroup instance
         hg = Hostgroup(
@@ -350,14 +367,28 @@ class PhysicalDevice(Host):
             logger=self.logger,
             nested_sitegroup_flag=self.config["traverse_site_groups"],
             nested_region_flag=self.config["traverse_regions"],
+            nested_role_flag=self.config["traverse_roles"],
             nb_groups=nb_site_groups,
             nb_regions=nb_regions,
+            nb_roles=nb_roles,
         )
         # Generate hostgroup based on hostgroup format
         if isinstance(hg_format, list):
             self.hostgroups = [hg.generate(f) for f in hg_format]
         else:
             self.hostgroups.append(hg.generate(hg_format))
+        zabbix_context = (
+            self.config_context.get("zabbix", {})
+            if isinstance(self.config_context, Mapping)
+            else {}
+        )
+        if isinstance(zabbix_context, Mapping) and (
+            hostgroup_context := zabbix_context.get("hostgroup")
+        ):
+            if isinstance(hostgroup_context, list):
+                self.hostgroups.extend(hg.generate(item) for item in hostgroup_context)
+            else:
+                self.hostgroups.append(hg.generate(hostgroup_context))
         # Remove duplicates and None values
         self.hostgroups = list(filter(None, list(set(self.hostgroups))))
         if self.hostgroups:
@@ -518,6 +549,48 @@ class PhysicalDevice(Host):
             return True
         self.logger.info("Host %s is non-primary cluster member.", self.name)
         return False
+
+    def adopt_cluster_host(self, members) -> bool:
+        """Transfer the cluster host ID from a former primary after failover."""
+        custom_field = self.config["device_cf"]
+        holders = [
+            member
+            for member in members
+            if member.id != self.id and member.custom_fields.get(custom_field)
+        ]
+        if not holders:
+            return False
+        if len(holders) > 1:
+            self.logger.warning(
+                "Host %s: multiple cluster members have a Zabbix ID; "
+                "not transferring the cluster host.",
+                self.name,
+            )
+            return False
+
+        former = holders[0]
+        zabbix_id = former.custom_fields[custom_field]
+        try:
+            self.nb.custom_fields[custom_field] = zabbix_id
+            self.nb.save()
+            former.custom_fields[custom_field] = None
+            former.save()
+        except NetboxRequestError as error:
+            message = f"Host {self.name}: unable to transfer Zabbix ID: {error}."
+            self.logger.error(message)
+            raise SyncExternalError(message) from error
+
+        self.zabbix_id = zabbix_id
+        self.logger.info(
+            "Host %s: took over Zabbix host %s from former primary %s.",
+            self.name,
+            zabbix_id,
+            former.name,
+        )
+        self.create_journal_entry(
+            "info", f"Took over Zabbix host {zabbix_id} from {former.name}"
+        )
+        return True
 
     def zbx_template_prepper(self, templates):
         """
@@ -1731,11 +1804,13 @@ class PhysicalDevice(Host):
         try:
             if oob:
                 return self._build_oob_interface_detail()
-            interfaces = self._build_interface_details(default_type=2)
+            interfaces = self._build_interface_details(
+                default_type=2, include_primary=bool(self.ip or self.dns)
+            )
             if (
                 self.config.get("oob_sync", False)
                 and (self.cleanup_source_marker or "").partition(":")[0] != "device-oob"
-                and self.oob_ip
+                and (self.oob_ip or self.oob_dns)
             ):
                 oob_interface = self._build_oob_interface_detail()
                 if any(
@@ -1926,9 +2001,7 @@ class PhysicalDevice(Host):
         proxy_name = None
         site = getattr(self.nb, "site", None)
 
-        zabbix_7_version = 7.0
-
-        if self.zabbix.version >= zabbix_7_version:
+        if zabbix_version(self.zabbix.version) >= PROXY_GROUPS_MINIMUM_VERSION:
             # Only insert groups in front of list for Zabbix7
             proxy_types.insert(0, "proxy_group")
 
@@ -2062,8 +2135,18 @@ class PhysicalDevice(Host):
                 self.logger.error(msg)
                 raise SyncExternalError(msg) from e
             # Set NetBox custom field to hostID value.
+            previous_hostid = self.nb.custom_fields.get(self.device_cf)
             self.nb.custom_fields[self.device_cf] = int(self.zabbix_id)
-            self.nb.save()
+            try:
+                self.nb.save()
+            except NetboxRequestError as error:
+                self.nb.custom_fields[self.device_cf] = previous_hostid
+                message = (
+                    f"Host {self.name}: unable to update NetBox custom field "
+                    f"{self.device_cf} with Zabbix host ID {self.zabbix_id}: {error}."
+                )
+                self.logger.error(message)
+                raise SyncExternalError(message) from error
             msg = f"Host {self.name}: Created host in Zabbix. (ID:{self.zabbix_id})"
             self.logger.info(msg)
             self.create_journal_entry("success", msg)

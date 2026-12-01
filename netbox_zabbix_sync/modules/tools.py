@@ -12,6 +12,21 @@ from jinja2 import Environment, TemplateError
 from netbox_zabbix_sync.modules import jinja_filters
 from netbox_zabbix_sync.modules.exceptions import HostgroupError, JinjaRenderError
 
+PROXY_GROUPS_MINIMUM_VERSION = (7, 0, 0)
+HOST_GROUPS_NAMING_THRESHOLD = (7, 0, 0)
+
+
+def zabbix_version(value) -> tuple[int, int, int]:
+    """Normalize Zabbix's version representations for numeric comparison."""
+    parts = []
+    for part in str(value).split("."):
+        try:
+            parts.append(int(part))
+        except ValueError:
+            break
+    normalized = [*parts, 0, 0, 0][:3]
+    return normalized[0], normalized[1], normalized[2]
+
 
 def convert_recordset(recordset):
     """Converts netbox RecordSet to list of dicts."""
@@ -48,7 +63,7 @@ def build_path(endpoint, list_of_dicts):
     if item is None:
         return []
     item_path.append(item["name"])
-    while item["_depth"] > 0:
+    while item.get("_depth", 0) > 0:
         parent = item["parent"]
         parent_id = _record_id(parent)
         if parent_id is None:
@@ -108,11 +123,15 @@ def jinjafy_config_context(nb, context: dict | None = None) -> dict:
         # Load additional Jinja2 filters
         j2env.filters.update(j2ipfilters.load_all())  # j2ipaddr filters
         j2env.filters.update(getmembers(jinja_filters, isfunction))  # custom filters
+
+        additional_context = {"nb": nb.api}
+
         try:
+            json_string = str(dumps(context))
             # Use our Zabbix config context as the Jinja2 template
             # and render it using the objects data dictionary
-            template = j2env.from_string(str(dumps(context)))
-            rendered_context = loads(template.render(data=data))
+            template = j2env.from_string(json_string)
+            rendered_context = loads(template.render(data=data, **additional_context))
 
             return rendered_context
         except (JSONDecodeError, TemplateError, TypeError) as e:
@@ -161,7 +180,7 @@ def field_mapper(host, mapper, nbdevice, logger):
     for nb_field, zbx_field in mapper.items():
         field_list = nb_field.split("/")  # convert str to list based on delimiter
         # start at the base of the dict...
-        value: object | dict = nbdevice
+        value: Any = nbdevice
         # ... and step through the dict till we find the needed value
         # Records have no .get(); indexing works on both Records and dicts.
         for item in field_list:
